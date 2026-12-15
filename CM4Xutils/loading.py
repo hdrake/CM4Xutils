@@ -992,6 +992,288 @@ def load_rho2_transports_ds(model, dmget=False, mirror=False, interval="all"):
     ds.attrs["model"] = model
     return ds
 
+# ---------------------------------------------------------------------------
+# Near-surface wind speed for air-sea gas exchange
+# ---------------------------------------------------------------------------
+
+# Chunking for the 6-hourly `atmos` reference winds (0.5-degree lat-lon, 360 x 576).
+# Every dim is named, for the reason given at `OPEN_CHUNKS`. 124 samples is the longest
+# month (31 days x 4), so a chunk is ~100 MB and never spans more than two months.
+WIND_OPEN_CHUNKS = {"time": 124, "lat": -1, "lon": -1}
+
+# pp location of the 6-hourly reference winds. Hard-coded rather than resolved with
+# `gu.get_local`, because `atmos` is archived at four frequencies (3hr, 6hr, daily,
+# monthly) and only this one holds sub-monthly `u_ref`/`v_ref`.
+WIND_PPNAME = "atmos"
+WIND_LOCAL = "6hr/5yr"
+WIND_SAMPLES_PER_DAY = 4
+
+
+def _month_starts(times):
+    """First instant of the calendar month containing each of `times` (cftime)."""
+    return [
+        type(t)(t.year, t.month, 1, has_year_zero=t.has_year_zero) for t in times
+    ]
+
+
+def _wind_sample_months(time):
+    """Assign each 6-hourly sample to the calendar month it represents.
+
+    A sample stamped exactly at 00Z on the first of a month is ambiguous on its face: it
+    is the *first* sample of that month if the stream is stamped at the start of each
+    6-hour window (00, 06, 12, 18Z), but the *last* sample of the previous month if it is
+    stamped at the end (06, 12, 18, 24Z), which is how the FMS diag manager labels output
+    written every 6 hours from a run starting at 00Z. The two cases are told apart by the
+    first stamp of the 5-year file, which always begins on 1 January: a start-stamped
+    stream begins at 00Z, an end-stamped (or window-centered) one does not.
+
+    Returns
+    -------
+    (year, month) : integer arrays, one entry per sample
+    """
+    t = time.values
+    step = t[1] - t[0]
+    first = t[0]
+    start_stamped = (first.month, first.day, first.hour) == (1, 1, 0)
+    # Shifting by half a step moves end-stamped samples back inside their own window
+    # (and leaves window-centered samples inside theirs), without crossing a month.
+    shifted = t if start_stamped else (t - step / 2)
+    year = np.array([d.year for d in shifted])
+    month = np.array([d.month for d in shifted])
+    return year, month
+
+
+def load_reference_winds(model, exp, time="*", dmget=False, mirror=False):
+    """Monthly mean-square and root-mean-square 10 m wind speed for one experiment.
+
+    Air-sea gas exchange parameterizations of the Wanninkhof (1992) family, including
+    the one in OCIM2, make the gas transfer (piston) velocity proportional to the
+    *square* of the wind speed. Fed with a time-averaged wind they therefore need the
+    time mean of the squared speed, <u^2 + v^2>, not the square of a mean speed: the
+    difference is the variance of the wind within the averaging period, which is of
+    order 20-25% of the total in the storm tracks.
+
+    CM4X archives no squared-wind diagnostic, and nothing at all about the wind on the
+    ocean grid. The monthly atmospheric diagnostics cannot supply it either -- `wind_ref`
+    is the mean *speed*, and the monthly `u_ref`/`v_ref` are vector means in which
+    synoptic variability cancels. The only archived stream that resolves the
+    sub-monthly variance is the 6-hourly `u_ref`/`v_ref` in `atmos/ts/6hr`, so the mean
+    square is accumulated from those here: square each sample, sum the two components,
+    and average over each calendar month.
+
+    The result stays on the atmospheric post-processing grid (0.5-degree lat-lon). It is
+    a grid-cell mean over all surface types -- open ocean, sea ice and land alike -- and
+    carries no sea-ice weighting.
+
+    Parameters
+    ----------
+    model : "CM4Xp25" or "CM4Xp125"
+    exp : experiment name (key of `exp_dict[model]`)
+    time : GFDL time glob, e.g. "201001*" for the 5-year file starting in 2010
+    dmget, mirror : forwarded to `gfdl_utils.core.open_frompp`
+
+    Returns
+    -------
+    ds : `xr.Dataset` with `wind_speed_squared` (m2 s-2) and `wind_speed_rms` (m s-1) on
+        (time, lat, lon), `time` being mid-month dates like the monthly-mean diagnostics.
+    """
+    pp = _rho2_pp(model, exp)
+    raw = gu.open_frompp(
+        pp, WIND_PPNAME, "ts", WIND_LOCAL, time, ["u_ref", "v_ref"],
+        dmget=dmget, mirror=mirror,
+        chunks=WIND_OPEN_CHUNKS,
+    )
+    assert_chunked(raw, where="load_reference_winds")
+
+    # --- what the archived samples are, read from the files rather than assumed ---
+    u_attrs = raw["u_ref"].attrs
+    source_long_name = u_attrs.get("long_name", "unknown")
+    source_cell_methods = u_attrs.get("cell_methods", "")
+    if "time: mean" in source_cell_methods:
+        sampling = (
+            "6-hour means, so variance at periods shorter than 6 hours is not included "
+            "and the mean square is a slight underestimate"
+        )
+    else:
+        sampling = (
+            "instantaneous 6-hourly samples, so the monthly mean square is an unbiased "
+            "estimate that includes variability at all resolved time scales"
+        )
+
+    # --- bin the samples into calendar months ---
+    year, month = _wind_sample_months(raw["time"])
+    month_index = xr.DataArray(year * 12 + (month - 1), dims="time", name="month_index")
+
+    # Every month must be complete: a short month would silently bias the mean toward
+    # whichever part of it was sampled.
+    cal_days = np.array([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31])
+    labels, counts = np.unique(month_index.values, return_counts=True)
+    expected = cal_days[labels % 12] * WIND_SAMPLES_PER_DAY
+    if not np.array_equal(counts, expected):
+        bad = [
+            f"{l // 12:04d}-{l % 12 + 1:02d}: {c} (expected {e})"
+            for l, c, e in zip(labels, counts, expected) if c != e
+        ]
+        raise ValueError(
+            f"{model}-{exp} 6-hourly winds do not fill every calendar month "
+            f"({'; '.join(bad[:6])}). Check the time stamps against "
+            f"`_wind_sample_months`."
+        )
+
+    speed_squared = raw["u_ref"] ** 2 + raw["v_ref"] ** 2
+    mean_square = speed_squared.groupby(month_index).mean("time")
+    mean_square = mean_square.rename({"month_index": "time"})
+
+    # Mid-month dates, the convention of every monthly-mean pp diagnostic, so that this
+    # product shares its `time` axis with the budget and tracer products.
+    t0 = raw["time"].values[0]
+    starts = [
+        type(t0)(int(l // 12), int(l % 12 + 1), 1, has_year_zero=t0.has_year_zero)
+        for l in labels
+    ]
+    ends = [
+        type(t0)(int((l + 1) // 12), int((l + 1) % 12 + 1), 1, has_year_zero=t0.has_year_zero)
+        for l in labels
+    ]
+    mid = [s + (e - s) / 2 for s, e in zip(starts, ends)]
+    mean_square = mean_square.assign_coords(time=("time", mid))
+    mean_square["time"].attrs = {"long_name": "time", "cell_methods": "time:mean"}
+    mean_square = mean_square.transpose("time", "lat", "lon")
+
+    ds = xr.Dataset({
+        "wind_speed_squared": mean_square,
+        "wind_speed_rms": np.sqrt(mean_square),
+    })
+    for c in ["lat", "lon"]:
+        ds[c].attrs = dict(raw[c].attrs)
+        # The matching bounds variables are re-attached from the static file by
+        # `load_wind_speed_ds`; until then the inherited pointer would dangle.
+        ds[c].attrs.pop("bounds", None)
+
+    ds["wind_speed_squared"].attrs = {
+        "long_name": "Monthly mean of the squared 10 m wind speed",
+        "units": "m2 s-2",
+        "cell_methods": "area:mean lat:mean lon:mean time:mean",
+    }
+    ds["wind_speed_rms"].attrs = {
+        "long_name": "Monthly root-mean-square 10 m wind speed",
+        "units": "m s-1",
+        "cell_methods": "area:mean lat:mean lon:mean time:root_mean_square",
+    }
+    derivation = (
+        f"Derived by CM4Xutils, not archived by the model: the 6-hourly `u_ref` and "
+        f"`v_ref` diagnostics (long_name \"{source_long_name}\", cell_methods "
+        f"\"{source_cell_methods}\") from the `{WIND_PPNAME}` pp component "
+        f"(`ts/{WIND_LOCAL}`) were squared and summed sample by sample, then averaged "
+        f"over each calendar month ({WIND_SAMPLES_PER_DAY} samples per day, every month "
+        f"complete). The source values are {sampling}. No horizontal regridding was "
+        f"applied: the field is on the atmospheric post-processing grid."
+    )
+    append_provenance(ds["wind_speed_squared"], derivation)
+    append_provenance(ds["wind_speed_rms"], derivation)
+    append_provenance(ds["wind_speed_rms"], (
+        "Square root of the monthly `wind_speed_squared`."
+    ))
+
+    ds.attrs["model"] = model
+    return ds
+
+
+def _assemble_experiments(model, interval, loader, label=""):
+    """Build the control/forced `exp` structure for one `interval` from a per-run loader.
+
+    This is the experiment selection, scenario concatenation and calendar alignment that
+    `load_wmt_ds` and `load_rho2_transports_ds` each spell out, with the per-experiment
+    loading step passed in, so a product with only a `time` axis can share it.
+
+    Parameters
+    ----------
+    loader : callable ``(exp, time) -> xr.Dataset``
+    label : short description of what is being loaded, for the progress messages
+    """
+    flags = _interval_load_flags(model, interval)
+    time, time_ctrl = flags["time"], flags["time_ctrl"]
+
+    def load(exp, t):
+        print(f"Loading {model}-{exp} {label} for interval `{interval}`.")
+        return loader(exp, t)
+
+    if flags["load_spin"]:
+        spinup = load("piControl-spinup", time_ctrl)
+    if flags["load_ctrl"]:
+        ctrl = load("piControl", time_ctrl)
+    if flags["load_ctrl_continued"]:
+        ctrl_continued = load("piControl-continued", time_ctrl)
+        ctrl = concat_scenarios([ctrl, ctrl_continued]) if flags["load_ctrl"] else ctrl_continued
+    if flags["load_hist"]:
+        forc = load("historical", time)
+    if flags["load_ssp5"]:
+        ssp5 = load("ssp585", time)
+        forc = concat_scenarios([forc, ssp5]) if flags["load_hist"] else ssp5
+
+    have_ctrl = flags["load_ctrl"] or flags["load_ctrl_continued"]
+    have_forc = flags["load_hist"] or flags["load_ssp5"]
+
+    def both_branches(ds):
+        # The forced run only branches off after the spin-up, so the spin-up stands in
+        # for both experiments.
+        return xr.concat([
+            ds.expand_dims({"exp": ["forced"]}),
+            ds.expand_dims({"exp": ["control"]}),
+        ], dim="exp", combine_attrs="override")
+
+    if have_ctrl:
+        if have_forc:
+            ctrl, forc = align_dates(ctrl, forc)
+            ds = xr.concat([
+                forc.expand_dims({"exp": ["forced"]}),
+                ctrl.expand_dims({"exp": ["control"]}),
+            ], dim="exp", combine_attrs="override")
+        else:
+            ds = ctrl.expand_dims({"exp": ["control"]})
+        if flags["load_spin"]:
+            ds = concat_scenarios([both_branches(spinup), ds])
+    elif flags["load_spin"]:
+        ds = both_branches(spinup)
+    else:
+        raise ValueError(f"No experiment covers interval {interval!r} for {model}.")
+
+    ds.coords["exp"].attrs = {"long_name": "Experiment type"}
+    ds.attrs["model"] = model
+    return ds
+
+
+def load_wind_speed_ds(model, dmget=False, mirror=False, interval="all"):
+    """Monthly RMS 10 m wind speed with the same `exp`/`time` structure as `load_wmt_ds`.
+
+    Wraps `load_reference_winds` in the control/forced `exp` dimension and calendar
+    alignment used by the budget product, and attaches the atmospheric grid's cell
+    bounds and land fraction from the `atmos` static file. See `load_reference_winds`
+    for what the fields are and why they are built from 6-hourly output.
+    """
+    ds = _assemble_experiments(
+        model, interval,
+        lambda exp, time: load_reference_winds(
+            model, exp, time=time, dmget=dmget, mirror=mirror
+        ),
+        label="reference winds",
+    )
+
+    # The atmospheric grid is the same c192 -> 0.5-degree regridding in every experiment
+    # of both models, so any one static file describes it.
+    static = gu.open_static(_rho2_pp(model, "historical"), WIND_PPNAME)
+    for c in ["lat", "lon"]:
+        bnds = f"{c}_bnds"
+        if bnds in static:
+            ds = ds.assign_coords({bnds: static[bnds].load()})
+            ds[c].attrs["bounds"] = bnds
+    if "land_mask" in static:
+        ds["land_mask"] = static["land_mask"].load()
+        ds["land_mask"].attrs.setdefault("cell_methods", "area:mean lat:mean lon:mean")
+
+    ds.attrs["description"] = _experiment_description(model)
+    return ds
+
 def load_tracer(odiv, tracer, time="*"):
     """Load a CM4X dataset with `tracer`."""
     meta = doralite.dora_metadata(odiv)

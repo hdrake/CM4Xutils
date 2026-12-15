@@ -74,12 +74,16 @@ cd scripts
 python coarsen_sigma2_budgets.py CM4Xp25 1750 5            # model, interval_start, interval_length (years)[, outdir]
 python coarsen_sigma2_tracers.py CM4Xp25 historical 1850 5 # model, experiment, interval_start, interval_length
 bash dmget_CM4Xp25-historical_ocean_month_rho2.sh          # pre-stage tape files
+bash stage_wind_speed_rms.sh CM4Xp25 2010 5                # pre-stage 6-hourly winds
+python wind_speed_rms.py CM4Xp25 2010 5                    # model, interval_start, interval_length[, outdir]
 ```
 
 Intervals are always multiples of 5 (the pp files are 5-year chunks). Outputs land in
 `data/coarsened/{model}_budgets_sigma2_{YYYY}-{YYYY}.zarr`, or in the optional fourth
 argument `outdir` for the budgets script — use that to regenerate a release into its own
-versioned folder without overwriting the current one.
+versioned folder without overwriting the current one. The wind product lands in
+`data/gas_exchange_winds/{model}_wind_speed_rms_{YYYY}-{YYYY}.zarr`, and
+`wind_speed_rms.py` takes the same optional `outdir`.
 
 ## Architecture
 
@@ -249,6 +253,31 @@ sigma2 by O(0.01–0.1 kg/m³) versus ≤v1.3.0 and matches the online density t
 The two v2.0.0 changes are complementary: the online-transport path relabels the model's
 own `rho2` layers as sigma2, and this makes the offline sigma2 coordinate use the same
 equation of state that defined those layers.
+
+### RMS wind speed for gas exchange (v2.1.0+)
+
+`load_reference_winds` / `load_wind_speed_ds` (loading.py) and `scripts/wind_speed_rms.py`
+build the wind input for quadratic gas-exchange laws (`kw ∝ u²`, as in OCIM2): the
+monthly mean of the *squared* 10 m wind speed and its square root. CM4X archives no wind
+fields on the ocean grid and no squared-wind diagnostic, and the monthly atmospheric
+means cannot supply one (`wind_ref` is the mean speed; monthly `u_ref`/`v_ref` are vector
+means), so the mean square is accumulated from the 6-hourly `u_ref`/`v_ref` in
+`atmos/ts/6hr/5yr` — the only archived stream that resolves sub-monthly wind variance.
+
+This product is deliberately *not* part of the ocean pipeline: it stays on the
+atmospheric 0.5° lat-lon grid (`lat`/`lon`, 360 × 576), never passes through
+`horizontally_coarsen`, and shares only the `exp` and `time` axes with the budget stores
+(built by `_assemble_experiments`, the same selection/alignment logic as `load_wmt_ds`).
+
+**Average `wind_speed_squared`, never `wind_speed_rms`.** The mean square is what
+averages linearly; time- or area-averaging the RMS reintroduces the bias the product
+exists to remove. The winds are all-surface grid-cell means with no sea-ice weighting.
+
+**Trust it over the ocean only.** The independent check is `⟨u²⟩ ≥ ⟨|u|⟩²` against the
+model's monthly `wind_ref`. It holds over the ocean (violated in <0.01% of cell-months
+equatorward of 88°, ratio ≈ 1.13 globally and ≈ 1.15 at 40–60°), but fails in a few
+percent of cell-months over tropical land, where four fixed-hour samples a day alias the
+diurnal cycle, and in ~20% within 2° of the poles, where the regridded components cancel.
 
 ## Versioning and provenance
 
